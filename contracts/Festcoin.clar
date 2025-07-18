@@ -11,12 +11,21 @@
 (define-constant err-already-claimed (err u107))
 (define-constant err-no-contribution (err u108))
 (define-constant err-invalid-amount (err u109))
+(define-constant err-voting-ended (err u110))
+(define-constant err-voting-not-ended (err u111))
+(define-constant err-already-voted (err u112))
+(define-constant err-proposal-not-found (err u113))
+(define-constant err-insufficient-tokens (err u114))
+(define-constant err-proposal-not-approved (err u115))
+(define-constant err-voting-in-progress (err u116))
 
 (define-data-var token-name (string-ascii 32) "Festcoin")
 (define-data-var token-symbol (string-ascii 10) "FEST")
 (define-data-var token-uri (optional (string-utf8 256)) none)
 (define-data-var token-decimals uint u6)
 (define-data-var next-festival-id uint u1)
+(define-data-var next-proposal-id uint u1)
+(define-data-var minimum-vote-tokens uint u100)
 
 (define-map festivals
   { festival-id: uint }
@@ -42,6 +51,38 @@
   { balance: uint }
 )
 
+(define-map festival-proposals
+  { proposal-id: uint }
+  {
+    proposer: principal,
+    name: (string-utf8 100),
+    description: (string-utf8 500),
+    funding-goal: uint,
+    duration-blocks: uint,
+    voting-end-block: uint,
+    yes-votes: uint,
+    no-votes: uint,
+    total-voting-power: uint,
+    approved: bool,
+    voting-active: bool,
+    festival-created: bool
+  }
+)
+
+(define-map proposal-votes
+  { proposal-id: uint, voter: principal }
+  {
+    vote-choice: bool,
+    voting-power: uint,
+    voted: bool
+  }
+)
+
+(define-map voter-snapshots
+  { proposal-id: uint, voter: principal }
+  { token-balance: uint }
+)
+
 (define-public (transfer (amount uint) (from principal) (to principal) (memo (optional (buff 34))))
   (begin
     (asserts! (or (is-eq from tx-sender) (is-eq from contract-caller)) err-not-token-owner)
@@ -53,6 +94,139 @@
   (begin
     (asserts! (is-eq tx-sender contract-owner) err-owner-only)
     (ft-mint? festcoin amount recipient)
+  )
+)
+
+(define-public (propose-festival (name (string-utf8 100)) (description (string-utf8 500)) (funding-goal uint) (duration-blocks uint) (voting-duration-blocks uint))
+  (let
+    (
+      (proposal-id (var-get next-proposal-id))
+      (voting-end-block (+ stacks-block-height voting-duration-blocks))
+    )
+    (asserts! (> funding-goal u0) err-invalid-amount)
+    (asserts! (> voting-duration-blocks u0) err-invalid-amount)
+    (asserts! (> duration-blocks u0) err-invalid-amount)
+    
+    (map-set festival-proposals
+      { proposal-id: proposal-id }
+      {
+        proposer: tx-sender,
+        name: name,
+        description: description,
+        funding-goal: funding-goal,
+        duration-blocks: duration-blocks,
+        voting-end-block: voting-end-block,
+        yes-votes: u0,
+        no-votes: u0,
+        total-voting-power: u0,
+        approved: false,
+        voting-active: true,
+        festival-created: false
+      }
+    )
+    (var-set next-proposal-id (+ proposal-id u1))
+    (ok proposal-id)
+  )
+)
+
+(define-public (vote-on-proposal (proposal-id uint) (vote-choice bool))
+  (let
+    (
+      (proposal (unwrap! (map-get? festival-proposals { proposal-id: proposal-id }) err-proposal-not-found))
+      (voter-balance (ft-get-balance festcoin tx-sender))
+      (existing-vote (default-to { vote-choice: false, voting-power: u0, voted: false }
+        (map-get? proposal-votes { proposal-id: proposal-id, voter: tx-sender })))
+    )
+    (asserts! (get voting-active proposal) err-voting-ended)
+    (asserts! (< stacks-block-height (get voting-end-block proposal)) err-voting-ended)
+    (asserts! (not (get voted existing-vote)) err-already-voted)
+    (asserts! (>= voter-balance (var-get minimum-vote-tokens)) err-insufficient-tokens)
+    
+    (map-set voter-snapshots
+      { proposal-id: proposal-id, voter: tx-sender }
+      { token-balance: voter-balance }
+    )
+    
+    (map-set proposal-votes
+      { proposal-id: proposal-id, voter: tx-sender }
+      {
+        vote-choice: vote-choice,
+        voting-power: voter-balance,
+        voted: true
+      }
+    )
+    
+    (map-set festival-proposals
+      { proposal-id: proposal-id }
+      (merge proposal {
+        yes-votes: (if vote-choice (+ (get yes-votes proposal) voter-balance) (get yes-votes proposal)),
+        no-votes: (if vote-choice (get no-votes proposal) (+ (get no-votes proposal) voter-balance)),
+        total-voting-power: (+ (get total-voting-power proposal) voter-balance)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (finalize-proposal-voting (proposal-id uint))
+  (let
+    (
+      (proposal (unwrap! (map-get? festival-proposals { proposal-id: proposal-id }) err-proposal-not-found))
+    )
+    (asserts! (get voting-active proposal) err-voting-ended)
+    (asserts! (>= stacks-block-height (get voting-end-block proposal)) err-voting-not-ended)
+    
+    (let
+      (
+        (approval-threshold (/ (get total-voting-power proposal) u2))
+        (is-approved (> (get yes-votes proposal) approval-threshold))
+      )
+      (map-set festival-proposals
+        { proposal-id: proposal-id }
+        (merge proposal {
+          approved: is-approved,
+          voting-active: false
+        })
+      )
+      (ok is-approved)
+    )
+  )
+)
+
+(define-public (create-festival-from-proposal (proposal-id uint))
+  (let
+    (
+      (proposal (unwrap! (map-get? festival-proposals { proposal-id: proposal-id }) err-proposal-not-found))
+      (festival-id (var-get next-festival-id))
+      (end-block (+ stacks-block-height (get duration-blocks proposal)))
+    )
+    (asserts! (is-eq tx-sender (get proposer proposal)) err-not-token-owner)
+    (asserts! (get approved proposal) err-proposal-not-approved)
+    (asserts! (not (get voting-active proposal)) err-voting-in-progress)
+    (asserts! (not (get festival-created proposal)) err-already-claimed)
+    
+    (map-set festivals
+      { festival-id: festival-id }
+      {
+        creator: tx-sender,
+        name: (get name proposal),
+        description: (get description proposal),
+        funding-goal: (get funding-goal proposal),
+        current-funding: u0,
+        end-block: end-block,
+        claimed: false,
+        active: true
+      }
+    )
+    
+    (map-set festival-proposals
+      { proposal-id: proposal-id }
+      (merge proposal { festival-created: true })
+    )
+    
+    (var-set next-festival-id (+ festival-id u1))
+    (ok festival-id)
   )
 )
 
@@ -238,5 +412,69 @@
       (ok false)
     )
     err-festival-not-found
+  )
+)
+
+(define-read-only (get-proposal (proposal-id uint))
+  (map-get? festival-proposals { proposal-id: proposal-id })
+)
+
+(define-read-only (get-proposal-vote (proposal-id uint) (voter principal))
+  (map-get? proposal-votes { proposal-id: proposal-id, voter: voter })
+)
+
+(define-read-only (get-voter-snapshot (proposal-id uint) (voter principal))
+  (map-get? voter-snapshots { proposal-id: proposal-id, voter: voter })
+)
+
+(define-read-only (get-proposal-results (proposal-id uint))
+  (match (map-get? festival-proposals { proposal-id: proposal-id })
+    proposal (ok {
+      yes-votes: (get yes-votes proposal),
+      no-votes: (get no-votes proposal),
+      total-voting-power: (get total-voting-power proposal),
+      approval-threshold: (/ (get total-voting-power proposal) u2),
+      is-approved: (get approved proposal),
+      voting-active: (get voting-active proposal),
+      blocks-remaining: (if (> (get voting-end-block proposal) stacks-block-height)
+                          (- (get voting-end-block proposal) stacks-block-height)
+                          u0)
+    })
+    err-proposal-not-found
+  )
+)
+
+(define-read-only (can-vote-on-proposal (proposal-id uint) (voter principal))
+  (match (map-get? festival-proposals { proposal-id: proposal-id })
+    proposal (match (map-get? proposal-votes { proposal-id: proposal-id, voter: voter })
+      existing-vote (ok (and
+        (get voting-active proposal)
+        (< stacks-block-height (get voting-end-block proposal))
+        (not (get voted existing-vote))
+        (>= (ft-get-balance festcoin voter) (var-get minimum-vote-tokens))
+      ))
+      (ok (and
+        (get voting-active proposal)
+        (< stacks-block-height (get voting-end-block proposal))
+        (>= (ft-get-balance festcoin voter) (var-get minimum-vote-tokens))
+      ))
+    )
+    err-proposal-not-found
+  )
+)
+
+(define-read-only (get-voting-power (voter principal))
+  (ok (ft-get-balance festcoin voter))
+)
+
+(define-read-only (get-minimum-vote-tokens)
+  (ok (var-get minimum-vote-tokens))
+)
+
+(define-public (set-minimum-vote-tokens (new-minimum uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set minimum-vote-tokens new-minimum)
+    (ok true)
   )
 )

@@ -18,6 +18,13 @@
 (define-constant err-insufficient-tokens (err u114))
 (define-constant err-proposal-not-approved (err u115))
 (define-constant err-voting-in-progress (err u116))
+(define-constant err-ticket-not-found (err u117))
+(define-constant err-ticket-sold-out (err u118))
+(define-constant err-invalid-ticket-tier (err u119))
+(define-constant err-ticket-sales-not-active (err u120))
+(define-constant err-ticket-already-used (err u121))
+(define-constant err-not-ticket-owner (err u122))
+(define-constant err-invalid-ticket-price (err u123))
 
 (define-data-var token-name (string-ascii 32) "Festcoin")
 (define-data-var token-symbol (string-ascii 10) "FEST")
@@ -26,6 +33,7 @@
 (define-data-var next-festival-id uint u1)
 (define-data-var next-proposal-id uint u1)
 (define-data-var minimum-vote-tokens uint u100)
+(define-data-var next-ticket-id uint u1)
 
 (define-map festivals
   { festival-id: uint }
@@ -81,6 +89,46 @@
 (define-map voter-snapshots
   { proposal-id: uint, voter: principal }
   { token-balance: uint }
+)
+
+(define-map ticket-tiers
+  { festival-id: uint, tier-id: uint }
+  {
+    tier-name: (string-utf8 50),
+    price: uint,
+    max-supply: uint,
+    current-supply: uint,
+    benefits: (string-utf8 200),
+    active: bool
+  }
+)
+
+(define-map festival-tickets
+  { ticket-id: uint }
+  {
+    festival-id: uint,
+    tier-id: uint,
+    owner: principal,
+    purchase-price: uint,
+    purchased-at-block: uint,
+    used: bool,
+    transferable: bool
+  }
+)
+
+(define-map festival-ticket-sales
+  { festival-id: uint }
+  {
+    total-revenue: uint,
+    tickets-sold: uint,
+    sales-active: bool,
+    revenue-claimed: bool
+  }
+)
+
+(define-map ticket-ownership
+  { owner: principal, ticket-id: uint }
+  { owned: bool }
 )
 
 (define-public (transfer (amount uint) (from principal) (to principal) (memo (optional (buff 34))))
@@ -342,6 +390,184 @@
   )
 )
 
+(define-public (create-ticket-tier (festival-id uint) (tier-id uint) (tier-name (string-utf8 50)) (price uint) (max-supply uint) (benefits (string-utf8 200)))
+  (let
+    (
+      (festival (unwrap! (map-get? festivals { festival-id: festival-id }) err-festival-not-found))
+    )
+    (asserts! (is-eq tx-sender (get creator festival)) err-not-token-owner)
+    (asserts! (get active festival) err-festival-ended)
+    (asserts! (> price u0) err-invalid-ticket-price)
+    (asserts! (> max-supply u0) err-invalid-amount)
+    
+    (map-set ticket-tiers
+      { festival-id: festival-id, tier-id: tier-id }
+      {
+        tier-name: tier-name,
+        price: price,
+        max-supply: max-supply,
+        current-supply: u0,
+        benefits: benefits,
+        active: true
+      }
+    )
+    
+    (if (is-none (map-get? festival-ticket-sales { festival-id: festival-id }))
+      (map-set festival-ticket-sales
+        { festival-id: festival-id }
+        {
+          total-revenue: u0,
+          tickets-sold: u0,
+          sales-active: true,
+          revenue-claimed: false
+        }
+      )
+      true
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (activate-ticket-sales (festival-id uint))
+  (let
+    (
+      (festival (unwrap! (map-get? festivals { festival-id: festival-id }) err-festival-not-found))
+    )
+    (asserts! (is-eq tx-sender (get creator festival)) err-not-token-owner)
+    (asserts! (get active festival) err-festival-ended)
+    
+    (map-set festival-ticket-sales
+      { festival-id: festival-id }
+      (merge 
+        (default-to { total-revenue: u0, tickets-sold: u0, sales-active: false, revenue-claimed: false }
+          (map-get? festival-ticket-sales { festival-id: festival-id }))
+        { sales-active: true }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (purchase-ticket (festival-id uint) (tier-id uint))
+  (let
+    (
+      (festival (unwrap! (map-get? festivals { festival-id: festival-id }) err-festival-not-found))
+      (tier (unwrap! (map-get? ticket-tiers { festival-id: festival-id, tier-id: tier-id }) err-invalid-ticket-tier))
+      (sales-info (unwrap! (map-get? festival-ticket-sales { festival-id: festival-id }) err-ticket-sales-not-active))
+      (ticket-id (var-get next-ticket-id))
+    )
+    (asserts! (get active festival) err-festival-ended)
+    (asserts! (get active tier) err-invalid-ticket-tier)
+    (asserts! (get sales-active sales-info) err-ticket-sales-not-active)
+    (asserts! (< (get current-supply tier) (get max-supply tier)) err-ticket-sold-out)
+    
+    (try! (ft-transfer? festcoin (get price tier) tx-sender (as-contract tx-sender)))
+    
+    (map-set festival-tickets
+      { ticket-id: ticket-id }
+      {
+        festival-id: festival-id,
+        tier-id: tier-id,
+        owner: tx-sender,
+        purchase-price: (get price tier),
+        purchased-at-block: stacks-block-height,
+        used: false,
+        transferable: true
+      }
+    )
+    
+    (map-set ticket-ownership
+      { owner: tx-sender, ticket-id: ticket-id }
+      { owned: true }
+    )
+    
+    (map-set ticket-tiers
+      { festival-id: festival-id, tier-id: tier-id }
+      (merge tier { current-supply: (+ (get current-supply tier) u1) })
+    )
+    
+    (map-set festival-ticket-sales
+      { festival-id: festival-id }
+      (merge sales-info {
+        total-revenue: (+ (get total-revenue sales-info) (get price tier)),
+        tickets-sold: (+ (get tickets-sold sales-info) u1)
+      })
+    )
+    
+    (var-set next-ticket-id (+ ticket-id u1))
+    (ok ticket-id)
+  )
+)
+
+(define-public (transfer-ticket (ticket-id uint) (new-owner principal))
+  (let
+    (
+      (ticket (unwrap! (map-get? festival-tickets { ticket-id: ticket-id }) err-ticket-not-found))
+    )
+    (asserts! (is-eq tx-sender (get owner ticket)) err-not-ticket-owner)
+    (asserts! (get transferable ticket) err-not-token-owner)
+    (asserts! (not (get used ticket)) err-ticket-already-used)
+    
+    (map-set festival-tickets
+      { ticket-id: ticket-id }
+      (merge ticket { owner: new-owner })
+    )
+    
+    (map-set ticket-ownership
+      { owner: tx-sender, ticket-id: ticket-id }
+      { owned: false }
+    )
+    
+    (map-set ticket-ownership
+      { owner: new-owner, ticket-id: ticket-id }
+      { owned: true }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (use-ticket (ticket-id uint))
+  (let
+    (
+      (ticket (unwrap! (map-get? festival-tickets { ticket-id: ticket-id }) err-ticket-not-found))
+      (festival (unwrap! (map-get? festivals { festival-id: (get festival-id ticket) }) err-festival-not-found))
+    )
+    (asserts! (is-eq tx-sender (get creator festival)) err-not-token-owner)
+    (asserts! (not (get used ticket)) err-ticket-already-used)
+    
+    (map-set festival-tickets
+      { ticket-id: ticket-id }
+      (merge ticket { used: true })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (claim-ticket-revenue (festival-id uint))
+  (let
+    (
+      (festival (unwrap! (map-get? festivals { festival-id: festival-id }) err-festival-not-found))
+      (sales-info (unwrap! (map-get? festival-ticket-sales { festival-id: festival-id }) err-ticket-sales-not-active))
+    )
+    (asserts! (is-eq tx-sender (get creator festival)) err-not-token-owner)
+    (asserts! (not (get revenue-claimed sales-info)) err-already-claimed)
+    (asserts! (> (get total-revenue sales-info) u0) err-no-contribution)
+    
+    (try! (as-contract (ft-transfer? festcoin (get total-revenue sales-info) tx-sender (get creator festival))))
+    
+    (map-set festival-ticket-sales
+      { festival-id: festival-id }
+      (merge sales-info { revenue-claimed: true })
+    )
+    
+    (ok (get total-revenue sales-info))
+  )
+)
+
 (define-read-only (get-name)
   (ok (var-get token-name))
 )
@@ -478,3 +704,62 @@
     (ok true)
   )
 )
+
+(define-read-only (get-ticket-tier (festival-id uint) (tier-id uint))
+  (map-get? ticket-tiers { festival-id: festival-id, tier-id: tier-id })
+)
+
+(define-read-only (get-festival-ticket (ticket-id uint))
+  (map-get? festival-tickets { ticket-id: ticket-id })
+)
+
+(define-read-only (get-ticket-sales-info (festival-id uint))
+  (map-get? festival-ticket-sales { festival-id: festival-id })
+)
+
+(define-read-only (get-ticket-availability (festival-id uint) (tier-id uint))
+  (match (map-get? ticket-tiers { festival-id: festival-id, tier-id: tier-id })
+    tier (ok {
+      available: (- (get max-supply tier) (get current-supply tier)),
+      max-supply: (get max-supply tier),
+      current-supply: (get current-supply tier),
+      price: (get price tier),
+      active: (get active tier)
+    })
+    err-invalid-ticket-tier
+  )
+)
+
+(define-read-only (owns-ticket (owner principal) (ticket-id uint))
+  (default-to false (get owned (map-get? ticket-ownership { owner: owner, ticket-id: ticket-id })))
+)
+
+(define-read-only (is-ticket-valid (ticket-id uint))
+  (match (map-get? festival-tickets { ticket-id: ticket-id })
+    ticket (ok (and
+      (not (get used ticket))
+      (get transferable ticket)
+    ))
+    err-ticket-not-found
+  )
+)
+
+(define-read-only (get-festival-revenue-summary (festival-id uint))
+  (match (map-get? festival-ticket-sales { festival-id: festival-id })
+    sales-info (ok {
+      ticket-revenue: (get total-revenue sales-info),
+      tickets-sold: (get tickets-sold sales-info),
+      revenue-claimed: (get revenue-claimed sales-info),
+      sales-active: (get sales-active sales-info)
+    })
+    (ok {
+      ticket-revenue: u0,
+      tickets-sold: u0,
+      revenue-claimed: false,
+      sales-active: false
+    })
+  )
+)
+
+
+

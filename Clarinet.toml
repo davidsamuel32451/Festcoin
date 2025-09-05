@@ -9,6 +9,10 @@ requirements = []
 path = 'contracts/Festcoin.clar'
 clarity_version = 3
 epoch = 3.1
+[contracts.FestivalReputation]
+path = 'contracts/FestivalReputation.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
